@@ -229,6 +229,7 @@ function setupPreviewAutoUpdate() {
     });
     bindAutoUpdate('pageSize', ['change']);
     bindAutoUpdate('gridRows', ['input', 'change']);
+    bindAutoUpdate('alignRims', ['change']);
     bindAutoUpdate('gridCols', ['input', 'change']);
 
     // 2. Scale Controls
@@ -293,6 +294,54 @@ function handleModeChange(e) {
     logTerminal(`Mode changed to: ${mode}`, 'info');
 }
 
+// Draws an SVG file on white and returns it as a PNG blob: the server lays out these pixels, and puts
+// the original vector drawing back in the SVG export (see load_svg in backend_logic.py)
+async function rasterizeSvg(file) {
+    const root = new DOMParser().parseFromString(await file.text(), 'image/svg+xml').documentElement;
+    const PX = { mm: 96 / 25.4, cm: 96 / 2.54, in: 96, pt: 96 / 72, pc: 16, px: 1 };
+    const readSize = name => {
+        const match = /^\s*([\d.]+)\s*(mm|cm|in|pt|pc|px)?\s*$/i.exec(root.getAttribute(name) || '');
+        return match ? match[1] * PX[(match[2] || 'px').toLowerCase()] : 0;
+    };
+    const box = (root.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+    let width = readSize('width'), height = readSize('height');
+    if (box.length === 4) {
+        if (!width) width = height ? height * box[2] / box[3] : box[2];
+        if (!height) height = width * box[3] / box[2];
+    } else {
+        root.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    }
+    if (root.localName !== 'svg' || !(width > 0 && height > 0)) throw new Error('not an SVG with a size');
+
+    // Real-size drawings at SVG_PHYSICAL_DPI (backend_logic.py), the others 1 unit = 1 pixel
+    const realSize = /(mm|cm|in|pt|pc)\s*$/i.test(root.getAttribute('width') || root.getAttribute('height') || '');
+    const scale = realSize ? 300 / 96 : 1;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    root.setAttribute('width', canvas.width);
+    root.setAttribute('height', canvas.height);
+
+    const url = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(root)], { type: 'image/svg+xml' }));
+    try {
+        const img = new Image();
+        await new Promise((resolve, reject) => {
+            img.onload = resolve;
+            img.onerror = () => reject(new Error('the browser cannot draw it'));
+            img.src = url;
+        });
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = 'white';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) throw new Error('too large to draw');
+    return blob;
+}
+
 async function handleImageUpload(e) {
     const files = e.target.files;
     if (!files || files.length === 0) return;
@@ -343,6 +392,13 @@ async function handleImageUpload(e) {
 
             for (let file of batch) {
                 formData.append('images', file);
+                if (/\.svg$/i.test(file.name)) {
+                    try {
+                        formData.append('svg_rasters', await rasterizeSvg(file), file.name);
+                    } catch (error) {
+                        console.warn(file.name, error); // without its pixels the server reports the file as not drawable
+                    }
+                }
             }
 
             const response = await fetch('/api/upload-images', {
@@ -372,6 +428,10 @@ async function handleImageUpload(e) {
 
         if (allErrors.length > 0) {
             allErrors.forEach(err => logTerminal(err, 'warning'));
+            const skipped = document.createElement('div');
+            skipped.className = 'small text-danger';
+            skipped.textContent = `Skipped: ${allErrors.join('; ')}`;
+            uploadStatus.appendChild(skipped);
         }
 
         // Update status text on overlay before preview generation
@@ -495,6 +555,7 @@ async function generateLayoutPreview() {
             dividerThickness: parseInt(document.getElementById('dividerThickness').value) || 5,
             dividerWidth: parseInt(document.getElementById('dividerWidth').value) || 80,
             verticalAlignment: document.getElementById('verticalAlignment').value,
+            alignRims: document.getElementById('alignRims').checked,
             addObjectNumber: document.getElementById('addObjectNumber').checked,
             objectNumberPosition: document.getElementById('objectNumberPosition').value,
             objectNumberFontSize: parseInt(document.getElementById('objectNumberFontSize').value) || 18
@@ -670,6 +731,7 @@ async function handleGenerate() {
         divider_thickness: parseInt(document.getElementById('dividerThickness').value) || 5,
         divider_width: parseInt(document.getElementById('dividerWidth').value) || 80,
         vertical_alignment: document.getElementById('verticalAlignment').value,
+        align_rims: document.getElementById('alignRims').checked,
         add_object_number: document.getElementById('addObjectNumber').checked,
         object_number_position: document.getElementById('objectNumberPosition').value,
         object_number_font_size: parseInt(document.getElementById('objectNumberFontSize').value) || 18

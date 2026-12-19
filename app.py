@@ -72,7 +72,7 @@ app.secret_key = os.environ.get('SECRET_KEY') or os.urandom(24)
 app.config['UPLOAD_FOLDER'] = os.path.join(BASE_PATH, 'uploads')
 app.config['OUTPUT_FOLDER'] = os.path.join(BASE_PATH, 'outputs')
 app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024 * 1024  # 2GB max upload
-app.config['ALLOWED_EXTENSIONS'] = {'png', 'jpg', 'jpeg', 'tif', 'tiff', 'bmp'}
+app.config['ALLOWED_EXTENSIONS'] = {'png', 'jpg', 'jpeg', 'tif', 'tiff', 'bmp', 'svg'}
 app.config['ALLOWED_METADATA'] = {'xlsx', 'csv'}
 
 def _read_version(default: str) -> str:
@@ -119,12 +119,17 @@ def get_output_folder(create=False):
         os.makedirs(output_folder)
     return output_folder
 
+def border_padding(show_margin_border):
+    """(x, y) distance in px of the texts from the margins: they must not touch the border, if drawn."""
+    return (30, 20) if show_margin_border else (0, 0)
+
 def inject_svg_overlay(svg_content, scale_bar_data=None, table_num_data=None, page_width=0, page_height=0, margin=0, show_margin_border=False):
     """
     Helper to inject Scale Bar, Table Number, and Margin Border into the generated SVG string.
     This mimics the post-processing done on PIL images.
     """
     additions = []
+    inset_x, inset_y = border_padding(show_margin_border)
 
     # 1. Inject Margin Border
     if show_margin_border and page_width > 0 and page_height > 0:
@@ -136,7 +141,7 @@ def inject_svg_overlay(svg_content, scale_bar_data=None, table_num_data=None, pa
         sb_h = scale_bar_data['height']
         # Position: Bottom Right inside margins
         x = page_width - sb_w - margin
-        y = page_height - sb_h - margin
+        y = page_height - sb_h - margin - inset_y
         
         # Build SVG group for scale bar
         g = f'<g transform="translate({x}, {y})">'
@@ -160,8 +165,8 @@ def inject_svg_overlay(svg_content, scale_bar_data=None, table_num_data=None, pa
         
         # Determine coordinates based on position
         tx, ty, anchor = 0, 0, "start"
-        pad_x = margin + (15 if show_margin_border else 0)
-        pad_y = margin + (10 if show_margin_border else 0)
+        pad_x = margin + inset_x
+        pad_y = margin + inset_y
         
         if t_pos == 'top_left':
             tx, ty, anchor = pad_x, pad_y + t_size, "start"
@@ -170,20 +175,23 @@ def inject_svg_overlay(svg_content, scale_bar_data=None, table_num_data=None, pa
         elif t_pos == 'top_right':
             tx, ty, anchor = page_width - pad_x, pad_y + t_size, "end"
         elif t_pos == 'bottom_left':
-            tx, ty, anchor = pad_x, page_height - pad_x, "start"
+            tx, ty, anchor = pad_x, page_height - pad_y, "start"
         elif t_pos == 'bottom_center':
-            tx, ty, anchor = page_width / 2, page_height - pad_x, "middle"
+            tx, ty, anchor = page_width / 2, page_height - pad_y, "middle"
         elif t_pos == 'bottom_right':
-            tx, ty, anchor = page_width - pad_x, page_height - pad_x, "end"
+            # Above the scale bar, which sits in the same corner
+            above_bar = scale_bar_data['height'] + 10 if scale_bar_data else 0
+            tx, ty, anchor = page_width - pad_x, page_height - pad_y - above_bar, "end"
 
         additions.append(f'<text x="{tx}" y="{ty}" font-family="Arial" font-size="{t_size}" font-weight="bold" fill="black" text-anchor="{anchor}">{text_str}</text>')
 
     if not additions:
         return svg_content
 
-    # Insert before closing </svg>
+    # Insert before the last </svg>: the vector drawings on the page have their own
     injection = "\n".join(additions)
-    return svg_content.replace('</svg>', f'{injection}\n</svg>')
+    page, closing, _ = svg_content.rpartition('</svg>')
+    return f'{page}{injection}\n{closing}'
 
 
 # ==================== AUTO-SHUTDOWN WATCHDOG & BEACON ====================
@@ -390,6 +398,8 @@ def upload_images():
     
     uploaded_files = []
     errors = []
+    # The browser draws each SVG and sends the pixels under the same file name
+    svg_rasters = {f.filename: f for f in request.files.getlist('svg_rasters')}
     
     for file in files:
         if file and file.filename:
@@ -397,6 +407,17 @@ def upload_images():
                 filename = secure_filename(file.filename)
                 filepath = os.path.join(session_folder, filename)
                 file.save(filepath)
+                if filename.lower().endswith('.svg'):
+                    # Say now what would otherwise be a drawing silently missing from the plates
+                    try:
+                        svg_rasters[file.filename].save(filepath + '.raster')
+                        backend_logic.load_svg(filepath)
+                    except Exception:
+                        for path in (filepath, filepath + '.raster'):
+                            if os.path.exists(path):
+                                os.remove(path)
+                        errors.append(f"{filename} could not be drawn: not a valid SVG, or it has no size")
+                        continue
                 uploaded_files.append({
                     'name': filename,
                     'size': os.path.getsize(filepath)
@@ -482,6 +503,7 @@ def preview():
         show_margin_border = data.get('showMarginBorder', False)
         top_spacing_px = int(data.get('topSpacingPx', data.get('top_spacing_px', 40)))
         effective_top_margin = margin_px + top_spacing_px
+        inset_x, inset_y = border_padding(show_margin_border)
         page_break_on_primary_change = data.get('pageBreakOnPrimaryChange', False)
         primary_break_type = data.get('primaryBreakType', 'new_page')
         show_primary_sort_header = data.get('showPrimarySortHeader', False)
@@ -489,12 +511,13 @@ def preview():
         divider_thickness = int(data.get('dividerThickness', 5))
         divider_width_percent = int(data.get('dividerWidth', 80))
         vertical_alignment = data.get('verticalAlignment', 'center')
+        align_rims = data.get('alignRims', True)
         add_object_number = data.get('addObjectNumber', False)
         object_number_position = data.get('objectNumberPosition', 'bottom_center')
         object_number_font_size = int(data.get('objectNumberFontSize', 18))
 
         # Load images
-        image_data = backend_logic.load_images_with_info(session_folder)
+        image_data = backend_logic.load_images_with_info(session_folder, pixels_per_cm=pixels_per_cm)
         if not image_data:
             return jsonify({'error': 'No valid images found'}), 400
         
@@ -567,11 +590,13 @@ def preview():
                 divider_thickness=divider_thickness,
                 divider_width_percent=divider_width_percent,
                 vertical_alignment=vertical_alignment,
+                align_rims=align_rims,
                 add_object_number=add_object_number,
                 object_number_position=object_number_position,
                 object_number_font_size=object_number_font_size,
                 show_sort_titles=show_primary_sort_header,
                 sort_title_font_size=sort_header_font_size,
+                title_x=margin_px + inset_x,
                 top_margin_px=effective_top_margin
             )
         else:
@@ -584,6 +609,7 @@ def preview():
                 object_number_font_size=object_number_font_size,
                 show_sort_titles=show_primary_sort_header,
                 sort_title_font_size=sort_header_font_size,
+                title_x=margin_px + inset_x,
                 top_margin_px=effective_top_margin
             )
         
@@ -608,7 +634,7 @@ def preview():
             # Add scale bar
             if scale_bar_img:
                 bar_x = page_w - scale_bar_img.width - margin_px
-                bar_y = page_h - scale_bar_img.height - margin_px
+                bar_y = page_h - scale_bar_img.height - margin_px - inset_y
                 page.paste(scale_bar_img, (bar_x, bar_y), scale_bar_img if scale_bar_img.mode == 'RGBA' else None)
             
             # Add table number
@@ -619,18 +645,18 @@ def preview():
                 except: font = ImageFont.load_default()
                 text = f"{table_prefix} {table_start_number + page_idx}"
 
-                pad_x = margin_px + (15 if show_margin_border else 0)
-                pad_y = margin_px + (10 if show_margin_border else 0)
+                pad_x = margin_px + inset_x
+                pad_y = margin_px + inset_y
                 if table_position == 'top_left': xy = (pad_x, pad_y)
                 elif table_position == 'top_right': 
                     bbox = draw.textbbox((0,0), text, font=font)
                     xy = (page_w - bbox[2] - pad_x, pad_y)
                 elif table_position == 'bottom_left':
                     bbox = draw.textbbox((0,0), text, font=font)
-                    xy = (pad_x, page_h - margin_px - (bbox[3] - bbox[1]) - (10 if show_margin_border else 0))
+                    xy = (pad_x, page_h - bbox[3] - pad_y)
                 elif table_position == 'bottom_right':
                     bbox = draw.textbbox((0,0), text, font=font)
-                    xy = (page_w - bbox[2] - pad_x, page_h - margin_px - (bbox[3] - bbox[1]) - (10 if show_margin_border else 0))
+                    xy = (page_w - bbox[2] - pad_x, page_h - bbox[3] - pad_y - (scale_bar_img.height + 10 if scale_bar_img else 0))
                 else: xy = (pad_x, pad_y) # Default
                 
                 draw.text(xy, text, font=font, fill="black")
@@ -707,15 +733,17 @@ def generate_layout():
         divider_thickness = int(data.get('divider_thickness', 5))
         divider_width_percent = int(data.get('divider_width', 80))
         vertical_alignment = data.get('vertical_alignment', 'center')
+        align_rims = data.get('align_rims', True)
         show_margin_border = data.get('show_margin_border', False)
         top_spacing_px = int(data.get('top_spacing_px', data.get('topSpacingPx', 40)))
         effective_top_margin = margin_px + top_spacing_px
+        inset_x, inset_y = border_padding(show_margin_border)
         add_object_number = data.get('add_object_number', False)
         object_number_position = data.get('object_number_position', 'bottom_center')
         object_number_font_size = int(data.get('object_number_font_size', 18))
 
         # Load images & Metadata
-        image_data = backend_logic.load_images_with_info(session_folder)
+        image_data = backend_logic.load_images_with_info(session_folder, pixels_per_cm=pixels_per_cm)
         metadata_files = [f for f in os.listdir(session_folder) if f.startswith('metadata_')]
         metadata = None
         if metadata_files:
@@ -780,11 +808,13 @@ def generate_layout():
                 divider_thickness=divider_thickness,
                 divider_width_percent=divider_width_percent,
                 vertical_alignment=vertical_alignment,
+                align_rims=align_rims,
                 add_object_number=add_object_number,
                 object_number_position=object_number_position,
                 object_number_font_size=object_number_font_size,
                 show_sort_titles=show_primary_sort_header,
                 sort_title_font_size=sort_header_font_size,
+                title_x=margin_px + inset_x,
                 top_margin_px=effective_top_margin
             )
         else:
@@ -797,6 +827,7 @@ def generate_layout():
                 object_number_font_size=object_number_font_size,
                 show_sort_titles=show_primary_sort_header,
                 sort_title_font_size=sort_header_font_size,
+                title_x=margin_px + inset_x,
                 top_margin_px=effective_top_margin
             )
         
@@ -808,7 +839,7 @@ def generate_layout():
         if scale_bar_img:
             for page in pil_pages:
                 bx = page_w - scale_bar_img.width - margin_px
-                by = page_h - scale_bar_img.height - margin_px
+                by = page_h - scale_bar_img.height - margin_px - inset_y
                 page.paste(scale_bar_img, (bx, by), scale_bar_img if scale_bar_img.mode == 'RGBA' else None)
 
         if add_table_number:
@@ -819,18 +850,18 @@ def generate_layout():
                 except: font = ImageFont.load_default()
                 text = f"{table_prefix} {table_start_number + i}"
 
-                pad_x = margin_px + (15 if show_margin_border else 0)
-                pad_y = margin_px + (10 if show_margin_border else 0)
+                pad_x = margin_px + inset_x
+                pad_y = margin_px + inset_y
                 if table_position == 'top_left': xy = (pad_x, pad_y)
                 elif table_position == 'top_right':
                     bbox = draw.textbbox((0, 0), text, font=font)
                     xy = (page_w - bbox[2] - pad_x, pad_y)
                 elif table_position == 'bottom_left':
                     bbox = draw.textbbox((0, 0), text, font=font)
-                    xy = (pad_x, page_h - margin_px - (bbox[3] - bbox[1]) - (10 if show_margin_border else 0))
+                    xy = (pad_x, page_h - bbox[3] - pad_y)
                 elif table_position == 'bottom_right':
                     bbox = draw.textbbox((0, 0), text, font=font)
-                    xy = (page_w - bbox[2] - pad_x, page_h - margin_px - (bbox[3] - bbox[1]) - (10 if show_margin_border else 0))
+                    xy = (page_w - bbox[2] - pad_x, page_h - bbox[3] - pad_y - (scale_bar_img.height + 10 if scale_bar_img else 0))
                 else: xy = (pad_x, pad_y)
 
                 draw.text(xy, text, font=font, fill="black")

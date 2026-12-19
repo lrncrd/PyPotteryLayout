@@ -340,7 +340,7 @@
                                         <label for="imageUpload" class="form-label fw-semibold text-dark mb-0">
                                             <i class="bi bi-images text-primary me-1"></i> Images
                                         </label>
-                                        <span class="badge bg-primary-subtle text-primary border border-primary-subtle">PNG, JPG, TIF, BMP</span>
+                                        <span class="badge bg-primary-subtle text-primary border border-primary-subtle">PNG, JPG, TIF, BMP, SVG</span>
                                     </div>
                                     <div class="file-upload-box p-3 border rounded-3 bg-white shadow-xs text-center position-relative">
                                         <input type="file" class="form-control file-input-overlay position-absolute top-0 start-0 w-100 h-100 opacity-0" id="imageUpload" multiple accept="image/*" style="cursor: pointer; z-index: 5;">
@@ -447,6 +447,10 @@
                                                 <input type="number" class="form-control border-secondary-subtle" id="gridCols" value="3" min="1" max="10">
                                             </div>
                                         </div>
+                                    </div>
+                                    <div class="form-check form-switch mt-3 mb-0">
+                                        <input class="form-check-input" type="checkbox" id="alignRims" checked>
+                                        <label class="form-check-label fw-medium text-dark" for="alignRims" title="Puts the rim (diameter) lines of the drawings of a row on one level. Drawings without a rim line stay centred.">Align rim lines in each row</label>
                                     </div>
                                 </div>
                             </div>

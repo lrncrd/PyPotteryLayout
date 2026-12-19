@@ -72,7 +72,7 @@ python app.py
 
 ## 🎯 Usage
 
-1. **Upload Images**: Drag & drop or select pottery images
+1. **Upload Images**: Drag & drop or select pottery images (PNG, JPG, TIF, BMP or SVG)
 2. **Add Metadata** (optional): Upload an Excel/CSV file with captions and sorting fields — the first column must be the image filename (extension and case are ignored)
 3. **Configure Layout**: Choose grid or puzzle layout, margins, spacing, scale bars and numbering
 4. **Preview & Export**: Check the layout, then export as SVG (fully editable in Inkscape), PDF or JPG

@@ -10,13 +10,20 @@ import re
 import random
 import io
 import base64
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 import rectpack
 from werkzeug.utils import secure_filename
 import openpyxl
 
-_IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp', '.gif')
+_IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp', '.gif', '.svg')
+
+# The browser draws real-size SVGs at this resolution: keep in sync with rasterizeSvg in app.js
+SVG_PHYSICAL_DPI = 300
+
+ET.register_namespace('', 'http://www.w3.org/2000/svg')
+ET.register_namespace('xlink', 'http://www.w3.org/1999/xlink')
 
 
 def normalize_match_key(value):
@@ -69,10 +76,15 @@ class SVGGenerator:
         save_img.save(buff, format="PNG")
         return base64.b64encode(buff.getvalue()).decode("utf-8")
 
-    def add_image(self, img, x, y, width=None, height=None):
-        """Adds an image element."""
+    def add_image(self, img, x, y, width=None, height=None, svg=None):
+        """Adds an image element, or the original vector drawing (svg, see load_svg) at the same place and size."""
         w = width if width else img.width
         h = height if height else img.height
+        if svg is not None:
+            for key, value in (('x', x), ('y', y), ('width', w), ('height', h)):
+                svg.set(key, str(value))
+            self.elements.append(ET.tostring(svg, encoding='unicode'))
+            return
         b64_str = self.img_to_base64(img)
         self.elements.append(
             f'<image x="{x}" y="{y}" width="{w}" height="{h}" href="data:image/png;base64,{b64_str}"/>'
@@ -210,26 +222,111 @@ def load_metadata(filepath, status_callback=print):
         return None
 
 
-def load_images_with_info(folder_path, status_callback=print):
+def _isolate_svg_names(root, prefix):
+    """Prefix the ids and CSS classes of a drawing: files from the same program reuse the same
+    ones ('cls-1' in Illustrator), and on a shared page they would restyle each other.
+    shortcut: CSS rules on bare tags (path{...}) still reach the other drawings, inline them if it happens."""
+    names = set()
+    for el in root.iter():
+        names.update([el.get('id', ''), *el.get('class', '').split()])
+    for el in root.iter():
+        for key, value in el.attrib.items():
+            if key == 'id':
+                value = prefix + value
+            elif key == 'class':
+                value = ' '.join(prefix + c for c in value.split())
+            elif key.split('}')[-1] == 'href' and value.startswith('#'):
+                value = '#' + prefix + value[1:]
+            else:
+                value = re.sub(r'(url\(\s*["\']?#)', r'\g<1>' + prefix, value)
+            el.set(key, value)
+        if el.tag == '{http://www.w3.org/2000/svg}style' and el.text:
+            css = re.sub(r'(url\(\s*["\']?#)', r'\g<1>' + prefix, el.text)
+            el.text = re.sub(r'([.#])([\w-]+)', lambda m: m[1] + prefix + m[2] if m[2] in names else m[0], css)
+
+
+def load_svg(filepath, pixels_per_cm=118, prefix=''):
+    """Return (PIL image on white, SVG root element) of a vector drawing.
+
+    The pixels come from the browser, which draws the SVG at upload (rasterizeSvg in app.js) and
+    sends them along: they are stored next to it as '<name>.svg.raster'.
+    Drawings sized in px, or with no size (PyPotteryTrace, Illustrator), keep 1 unit = 1 pixel like
+    a scan. Drawings sized in mm, cm, in or pt are real-size, so they follow the scale bar."""
+    root = ET.parse(filepath).getroot()
+    with Image.open(filepath + '.raster') as raster:
+        img = raster.convert('RGB')
+    dpi = SVG_PHYSICAL_DPI if re.search(r'(mm|cm|in|pt|pc)\s*$', root.get('width') or root.get('height') or '', re.I) else 96
+    if not root.get('viewBox'):
+        root.set('viewBox', f'0 0 {img.width * 96 / dpi} {img.height * 96 / dpi}')
+    if dpi != 96:
+        factor = pixels_per_cm * 2.54 / dpi
+        img = img.resize((max(1, round(img.width * factor)), max(1, round(img.height * factor))), Image.Resampling.LANCZOS)
+    _isolate_svg_names(root, prefix)
+    return img, root
+
+
+def load_images_with_info(folder_path, status_callback=print, pixels_per_cm=118):
     image_data = []
-    supported_formats = ('.png', '.jpg', '.jpeg', '.bmp', '.gif', '.tif', '.tiff')
     status_callback(f"Loading images from: {folder_path}...")
     if not os.path.isdir(folder_path):
         raise FileNotFoundError(f"'{folder_path}' does not exist.")
     
     for filename in sorted(os.listdir(folder_path)):
-        if filename.lower().endswith(supported_formats):
+        if filename.lower().endswith(_IMAGE_EXTENSIONS):
             try:
                 filepath = os.path.join(folder_path, filename)
+                if filename.lower().endswith('.svg'):
+                    img, svg = load_svg(filepath, pixels_per_cm, prefix=f'd{len(image_data)}-')
+                    image_data.append({'img': img, 'name': filename, 'svg': svg, 'rim_y': find_rim_line(img)})
+                    continue
                 img = Image.open(filepath)
                 # Store simple dict initially. SVG components added later.
-                image_data.append({'img': img.copy(), 'name': filename})
+                image_data.append({'img': img.copy(), 'name': filename, 'rim_y': find_rim_line(img)})
                 img.close()
-            except IOError:
+            except (IOError, ValueError, ET.ParseError):
                 status_callback(f"Warning: Could not load {filename}.")
     
     status_callback(f"Loaded {len(image_data)} images.")
     return image_data
+
+
+def find_rim_line(img):
+    """y in px of the rim (diameter) line of a pottery drawing, or None.
+
+    It is the topmost horizontal line that crosses at least half of the drawing. Fragments
+    without rim and lone profiles have none. Lines a little tilted or broken (scans) still count."""
+    if img.mode in ('RGBA', 'LA', 'PA') or 'transparency' in img.info:
+        flat = Image.new('RGBA', img.size, 'white')
+        flat.alpha_composite(img.convert('RGBA'))
+        img = flat
+    dark = img.convert('L').point(lambda v: 255 if v < 128 else 0)
+    box = dark.getbbox()
+    if not box:
+        return None
+    dark = dark.crop(box)
+    # Blocks of f x f px: one dark px makes the block dark, which bridges small gaps and tilts
+    f = max(1, dark.width // 400)
+    small = dark.reduce(f).point(lambda v: 255 if v else 0).convert('1')
+    needed = max(2, small.width // 2)
+    # One empty column band and one empty row, so that ImageChops.offset wraps around only blank pixels
+    runs = Image.new('1', (small.width + needed, small.height + 1), 0)
+    runs.paste(small, (0, 0))
+    runs = ImageChops.logical_or(runs, ImageChops.offset(runs, 0, 1))  # a line may cross two rows of blocks
+    width = 1  # bridge the gaps up to 1% of the drawing (lines broken by the scan or by the axis)
+    while width <= small.width // 100:
+        runs = ImageChops.logical_or(runs, ImageChops.offset(runs, width, 0))
+        width *= 2
+    length = 1  # px set in runs = start of a dark run of at least `length` blocks
+    while length < needed:
+        step = min(length, needed - length)
+        runs = ImageChops.logical_and(runs, ImageChops.offset(runs, -step, 0))
+        length += step
+    hit = runs.getbbox()
+    if not hit:
+        return None
+    # The darkest row of the band of the two block rows found
+    band = range(max(0, (hit[1] - 1) * f), min(dark.height, (hit[1] + 1) * f))
+    return box[1] + max(band, key=lambda y: dark.crop((0, y, dark.width, y + 1)).histogram()[255])
 
 
 def natural_sort_key(s):
@@ -335,6 +432,8 @@ def scale_images(image_data, scale_factor, status_callback=print):
         new_width = int(data['img'].width * scale_factor)
         new_height = int(data['img'].height * scale_factor)
         data['img'] = data['img'].resize((new_width, new_height), Image.Resampling.LANCZOS)
+        if data.get('rim_y') is not None:
+            data['rim_y'] = round(data['rim_y'] * scale_factor)
     return image_data
 
 
@@ -422,7 +521,8 @@ def _render_item_to_svg(svg_gen, item_data, abs_x, abs_y):
         svg_gen.add_image(
             comp['original_img'], 
             x = abs_x + dims['img_x'], 
-            y = abs_y + dims['img_y']
+            y = abs_y + dims['img_y'],
+            svg = item_data.get('svg')
         )
         
         # 2. Place the editable text
@@ -465,9 +565,9 @@ def _render_item_to_svg(svg_gen, item_data, abs_x, abs_y):
             anchor="end"
         )
 
-    # Case C: Generic Image (No captions, just a bitmap)
+    # Case C: Generic Image (No captions)
     else:
-        svg_gen.add_image(item_data['img'], abs_x, abs_y)
+        svg_gen.add_image(item_data['img'], abs_x, abs_y, svg=item_data.get('svg'))
 
 
 def mark_group_titles(image_data, sort_by, metadata):
@@ -499,16 +599,30 @@ def _draw_group_title(pil_page, svg_gen, text, x, y, font, size):
     svg_gen.add_text(text, x, y + size, size, font_family="Arial", anchor="start")
 
 
+def _row_offsets(row_images, align_rims):
+    """(row height, top of each image in the row). Centred, or with align_rims the rim lines
+    (find_rim_line) on one level; drawings without a rim line stay centred."""
+    heights = [d['img'].height for d in row_images]
+    rims = [d.get('rim_y') if align_rims else None for d in row_images]
+    level = max((r for r in rims if r is not None), default=None)
+    tops = [None if r is None else level - r for r in rims]
+    row_height = max([t + h for t, h in zip(tops, heights) if t is not None] +
+                     [h for t, h in zip(tops, heights) if t is None])
+    return row_height, [(row_height - h) // 2 if t is None else t for t, h in zip(tops, heights)]
+
+
 def place_images_grid(image_data, page_size_px, grid_size, margin_px, spacing_px,
                       page_break_on_primary_change=False, primary_sort_key=None,
                       primary_break_type='new_page', divider_thickness=5, divider_width_percent=80,
                       vertical_alignment='center', add_object_number=False, object_number_position='bottom_center',
                       object_number_font_size=18, show_sort_titles=False, sort_title_font_size=16,
-                      top_margin_px=None,
+                      top_margin_px=None, title_x=None, align_rims=False,
                       status_callback=print):
     
     if top_margin_px is None:
         top_margin_px = margin_px
+    if title_x is None:
+        title_x = margin_px
 
     rows_per_page, suggested_cols = grid_size
     page_width, page_height = page_size_px
@@ -593,6 +707,7 @@ def place_images_grid(image_data, page_size_px, grid_size, margin_px, spacing_px
                 temp_index = temp_image_index + 1
             
             if not row_images: break
+            row_height = _row_offsets(row_images, align_rims)[0]
             page_rows.append((row_images, row_height))
             temp_image_index = temp_index
             temp_rows_on_page += 1
@@ -647,14 +762,15 @@ def place_images_grid(image_data, page_size_px, grid_size, margin_px, spacing_px
             total_row_width_with_spacing = total_row_img_width + spacing_px * (len(row_images) - 1)
             current_x = margin_px + (available_width - total_row_width_with_spacing) // 2
             
-            for img_data in row_images:
+            row_tops = _row_offsets(row_images, align_rims)[1]
+            for img_data, row_top in zip(row_images, row_tops):
                 img = img_data['img']
-                paste_y = current_y + (row_height - img.height) // 2
+                paste_y = current_y + row_top
 
                 # Chapter title, left-aligned above the row (at the image if it is not the first)
                 if band and img_data.get('group_title'):
                     _draw_group_title(current_pil_page, current_svg_gen, img_data['group_title'],
-                                      margin_px if img_data is row_images[0] else current_x,
+                                      title_x if img_data is row_images[0] else current_x,
                                       title_y, title_font, sort_title_font_size)
                 
                 # 1. PIL Paste
@@ -737,7 +853,7 @@ def place_images_grid(image_data, page_size_px, grid_size, margin_px, spacing_px
             _render_item_to_svg(s, img_data, px, py)
 
             if show_sort_titles and img_data.get('group_title'):
-                _draw_group_title(p, s, img_data['group_title'], margin_px,
+                _draw_group_title(p, s, img_data['group_title'], title_x,
                                   max(5, margin_px // 2 - sort_title_font_size // 2),
                                   title_font, sort_title_font_size)
 
@@ -752,7 +868,7 @@ def place_images_puzzle(image_data, page_size_px, margin_px, spacing_px,
                         page_break_on_primary_change=False, primary_sort_key=None,
                         add_object_number=False, object_number_position='bottom_center',
                         object_number_font_size=18, show_sort_titles=False, sort_title_font_size=16,
-                        top_margin_px=None,
+                        top_margin_px=None, title_x=None,
                         status_callback=print):
 
     # Wrapper to handle grouping, then delegates to internal
@@ -772,7 +888,7 @@ def place_images_puzzle(image_data, page_size_px, margin_px, spacing_px,
                                                object_number_position=object_number_position,
                                                object_number_font_size=object_number_font_size,
                                                sort_title_font_size=sort_title_font_size,
-                                               top_margin_px=top_margin_px,
+                                               top_margin_px=top_margin_px, title_x=title_x,
                                                status_callback=status_callback)
             all_pil.extend(p)
             all_svg.extend(s)
@@ -783,17 +899,19 @@ def place_images_puzzle(image_data, page_size_px, margin_px, spacing_px,
                                            object_number_position=object_number_position,
                                            object_number_font_size=object_number_font_size,
                                            sort_title_font_size=sort_title_font_size,
-                                           top_margin_px=top_margin_px,
+                                           top_margin_px=top_margin_px, title_x=title_x,
                                            status_callback=status_callback)
 
 
 def _place_images_puzzle_internal(image_data, page_size_px, margin_px, spacing_px,
                                   add_object_number=False, object_number_position='bottom_center',
                                   object_number_font_size=18, batch_title=None, sort_title_font_size=16,
-                                  top_margin_px=None,
+                                  top_margin_px=None, title_x=None,
                                   status_callback=print):
     if top_margin_px is None:
         top_margin_px = margin_px
+    if title_x is None:
+        title_x = margin_px
 
     page_width, page_height = page_size_px
     bin_width = page_width - (2 * margin_px)
@@ -835,7 +953,7 @@ def _place_images_puzzle_internal(image_data, page_size_px, margin_px, spacing_p
         current_svg.add_rect(0, 0, page_width, page_height, fill="white")
 
         if i == 0 and batch_title:
-            _draw_group_title(current_pil, current_svg, batch_title, margin_px, top_margin_px,
+            _draw_group_title(current_pil, current_svg, batch_title, title_x, top_margin_px,
                               _title_font(sort_title_font_size), sort_title_font_size)
 
         # Prepare font
